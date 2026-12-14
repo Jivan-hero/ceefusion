@@ -88,8 +88,15 @@ document.addEventListener('DOMContentLoaded', () => {
   // SIGN-IN & SESSION SECURITY LOCKS
   // ==========================================================================
   const authStatus = document.getElementById('auth-status');
+  const recoveryFragment = new URLSearchParams(window.location.hash.slice(1));
   const isRecoveryRedirect = new URLSearchParams(window.location.search).get('recovery') === '1'
-    || window.location.hash.includes('type=recovery');
+    || recoveryFragment.get('type') === 'recovery';
+
+  function clearRecoveryFragment() {
+    if (isRecoveryRedirect && window.location.hash) {
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+    }
+  }
 
   function setAuthStatus(message = '', type = 'info') {
     if (!authStatus) return;
@@ -129,6 +136,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const overlay = document.getElementById('sign-in-screen');
 
     if (!supabaseClient) {
+      clearRecoveryFragment();
       setAuthStatus('The account service failed to load. Refresh the page or try again shortly.', 'danger');
       return;
     }
@@ -146,14 +154,21 @@ document.addEventListener('DOMContentLoaded', () => {
       overlay.style.pointerEvents = 'auto';
       setAuthStatus(friendlyAuthError(error), 'danger');
       return;
+    } finally {
+      clearRecoveryFragment();
     }
 
     if (session && isRecoveryRedirect) {
-      currentUserId = session.user.id;
       overlay.classList.remove('hidden');
       overlay.style.opacity = '1';
       overlay.style.pointerEvents = 'auto';
       switchAuthMode('reset-update');
+      return;
+    }
+
+    if (isRecoveryRedirect && !session) {
+      switchAuthMode('reset-request');
+      setAuthStatus('This reset link is unavailable. Request a new password-reset email.', 'warning');
       return;
     }
 
