@@ -9,6 +9,7 @@ const allowedOrigins = new Set([
 
 const MAX_MESSAGE_LENGTH = 1500;
 const MAX_HISTORY_MESSAGES = 10;
+const MAX_REQUEST_BYTES = 128 * 1024;
 const COURSE_SCOPE_REPLY = 'I can only help with the CeeFusion course: Physics, Chemistry, Biology, Mathematics, CEE/NEET practice, revision planning, and using this study platform. Please ask a course-related question.';
 
 function corsHeaders(origin: string | null) {
@@ -37,6 +38,32 @@ function cleanText(value: unknown, maxLength = MAX_MESSAGE_LENGTH) {
   return typeof value === 'string' ? value.trim().slice(0, maxLength) : '';
 }
 
+async function readPayload(request: Request) {
+  if (Number(request.headers.get('content-length')) > MAX_REQUEST_BYTES) return { tooLarge: true, payload: null };
+  if (!request.body) return { tooLarge: false, payload: null };
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let body = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_REQUEST_BYTES) {
+        await reader.cancel();
+        return { tooLarge: true, payload: null };
+      }
+      body += decoder.decode(value, { stream: true });
+    }
+    return { tooLarge: false, payload: JSON.parse(body + decoder.decode()) };
+  } catch {
+    return { tooLarge: false, payload: null };
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 Deno.serve(async (req) => {
   const origin = req.headers.get('origin');
 
@@ -48,53 +75,57 @@ Deno.serve(async (req) => {
   if (req.method !== 'POST') return jsonResponse({ error: 'Method not allowed' }, 405, origin);
   if (origin && !allowedOrigins.has(origin)) return jsonResponse({ error: 'Origin not allowed' }, 403, origin);
 
-  const apiKey = Deno.env.get('GEMINI_API_KEY');
-  if (!apiKey) return jsonResponse({ error: 'Tutor service is not configured' }, 503, origin);
-
   const authorization = req.headers.get('authorization');
   const supabaseUrl = Deno.env.get('SUPABASE_URL');
   const supabaseAnonKey = Deno.env.get('SUPABASE_ANON_KEY');
-  if (!authorization || !supabaseUrl || !supabaseAnonKey) {
+  if (!authorization?.startsWith('Bearer ')) {
     return jsonResponse({ error: 'Sign in to use the CeeFusion tutor' }, 401, origin);
   }
-
-  const userResponse = await fetch(`${supabaseUrl}/auth/v1/user`, {
-    headers: { Authorization: authorization, apikey: supabaseAnonKey },
-  });
-  if (!userResponse.ok) {
-    return jsonResponse({ error: 'Sign in to use the CeeFusion tutor' }, 401, origin);
-  }
-
-  const authenticatedUser = await userResponse.json().catch(() => null);
-  const userId = typeof authenticatedUser?.id === 'string' ? authenticatedUser.id : '';
-  if (!userId) return jsonResponse({ error: 'Sign in to use the CeeFusion tutor' }, 401, origin);
-
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
-  if (!serviceRoleKey) {
-    console.error('Course tutor rate limiter is not configured');
-    return jsonResponse({ error: 'Tutor service is not configured' }, 503, origin);
-  }
-
-  const quotaResponse = await fetch(`${supabaseUrl}/rest/v1/rpc/consume_course_chat_quota`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${serviceRoleKey}`,
-      apikey: serviceRoleKey,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ p_user_id: userId, p_limit: 12 }),
-  });
-  if (!quotaResponse.ok) {
-    console.error('Course tutor rate limiter failed', quotaResponse.status);
-    return jsonResponse({ error: 'Tutor service is temporarily unavailable' }, 503, origin);
-  }
-  const quotaAllowed = await quotaResponse.json().catch(() => false);
-  if (quotaAllowed !== true) {
-    return jsonResponse({ error: 'Too many tutor requests. Please wait a minute and try again.' }, 429, origin);
-  }
+  if (!supabaseUrl || !supabaseAnonKey) return jsonResponse({ error: 'Tutor service is temporarily unavailable' }, 503, origin);
 
   try {
-    const payload = await req.json();
+    const userResponse = await fetch(`${supabaseUrl}/auth/v1/user`, {
+      headers: { Authorization: authorization, apikey: supabaseAnonKey },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (userResponse.status === 401 || userResponse.status === 403) {
+      return jsonResponse({ error: 'Sign in to use the CeeFusion tutor' }, 401, origin);
+    }
+    if (!userResponse.ok) return jsonResponse({ error: 'Tutor service is temporarily unavailable' }, 503, origin);
+
+    const authenticatedUser = await userResponse.json().catch(() => null);
+    const userId = typeof authenticatedUser?.id === 'string' ? authenticatedUser.id : '';
+    if (!userId) return jsonResponse({ error: 'Sign in to use the CeeFusion tutor' }, 401, origin);
+
+    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+    if (!serviceRoleKey) {
+      console.error('Course tutor rate limiter is not configured');
+      return jsonResponse({ error: 'Tutor service is not configured' }, 503, origin);
+    }
+
+    const quotaResponse = await fetch(`${supabaseUrl}/rest/v1/rpc/consume_course_chat_quota`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${serviceRoleKey}`,
+        apikey: serviceRoleKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ p_user_id: userId, p_limit: 12 }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!quotaResponse.ok) {
+      console.error('Course tutor rate limiter failed', quotaResponse.status);
+      return jsonResponse({ error: 'Tutor service is temporarily unavailable' }, 503, origin);
+    }
+    const quotaAllowed = await quotaResponse.json().catch(() => null);
+    if (quotaAllowed === false) {
+      return jsonResponse({ error: 'Too many tutor requests. Please wait a minute and try again.' }, 429, origin);
+    }
+    if (quotaAllowed !== true) return jsonResponse({ error: 'Tutor service is temporarily unavailable' }, 503, origin);
+
+    const { tooLarge, payload } = await readPayload(req);
+    if (tooLarge) return jsonResponse({ error: 'The tutor request is too large' }, 413, origin);
+    if (!payload) return jsonResponse({ error: 'A valid tutor request is required' }, 400, origin);
     const rawMessages = Array.isArray(payload?.messages) ? payload.messages : [];
     const messages = rawMessages.slice(-MAX_HISTORY_MESSAGES)
       .map((message: Record<string, unknown>) => ({
@@ -149,18 +180,17 @@ CEE marking reminder: correct +1, incorrect -0.25, unanswered 0.
 ${courseContext}
 </CEEFUSION_COURSE_REFERENCE>`;
 
+    const apiKey = Deno.env.get('GEMINI_API_KEY');
+    if (!apiKey) return jsonResponse({ error: 'Tutor service is temporarily unavailable' }, 503, origin);
     const model = Deno.env.get('GEMINI_MODEL') || 'gemini-3.5-flash-lite';
-    const geminiController = new AbortController();
-    const geminiTimeout = setTimeout(() => geminiController.abort(), 45000);
-    let geminiResponse: Response;
-    try {
-      geminiResponse = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
-        {
+    const geminiResponse = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+      {
         method: 'POST',
-        signal: geminiController.signal,
+        signal: AbortSignal.timeout(45000),
         headers: {
           'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
         },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemInstruction }] },
@@ -174,17 +204,14 @@ ${courseContext}
             maxOutputTokens: 700,
           },
         }),
-        },
-      );
-    } finally {
-      clearTimeout(geminiTimeout);
-    }
+      },
+    );
 
-    const geminiData = await geminiResponse.json();
     if (!geminiResponse.ok) {
-      console.error('Gemini API error', geminiResponse.status, geminiData?.error?.message || 'Unknown error');
+      console.error('Gemini API error', geminiResponse.status);
       return jsonResponse({ error: 'The tutor model is temporarily unavailable' }, 502, origin);
     }
+    const geminiData = await geminiResponse.json();
 
     const reply = geminiData?.candidates?.[0]?.content?.parts
       ?.map((part: { text?: string }) => part.text || '')
@@ -194,10 +221,10 @@ ${courseContext}
     if (!reply) return jsonResponse({ error: 'The tutor returned an empty response' }, 502, origin);
     return jsonResponse({ reply }, 200, origin);
   } catch (error) {
-    console.error('course-chat error', error instanceof Error ? error.message : String(error));
-    if (error instanceof DOMException && error.name === 'AbortError') {
-      return jsonResponse({ error: 'The tutor model took too long to respond' }, 504, origin);
+    console.error('course-chat request failed', error instanceof Error ? error.name : 'Unknown');
+    if (error instanceof DOMException && ['AbortError', 'TimeoutError'].includes(error.name)) {
+      return jsonResponse({ error: 'The tutor request took too long to respond' }, 504, origin);
     }
-    return jsonResponse({ error: 'Unable to process the tutor request' }, 500, origin);
+    return jsonResponse({ error: 'Tutor service is temporarily unavailable' }, 503, origin);
   }
 });

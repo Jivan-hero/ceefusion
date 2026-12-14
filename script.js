@@ -118,7 +118,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const overlay = document.getElementById('sign-in-screen');
     overlay.style.opacity = '0';
     overlay.style.pointerEvents = 'none';
-    setTimeout(() => overlay.classList.add('hidden'), 500);
+    setTimeout(() => {
+      if (currentUserId === userId) overlay.classList.add('hidden');
+    }, 500);
     loadState();
     navigateTo('dashboard');
   }
@@ -167,6 +169,7 @@ document.addEventListener('DOMContentLoaded', () => {
         .eq('id', session.user.id)
         .maybeSingle();
 
+      if (currentUserId !== session.user.id) return;
       updateUserProfileUI({ name: profile?.name || 'Student', email: session.user.email, targetExam: profile?.target_exam || 'cee' });
 
       loadState();
@@ -634,21 +637,38 @@ document.addEventListener('DOMContentLoaded', () => {
   
   async function handleSignOut() {
     if (confirm("Are you sure you want to sign out? This locks the workspace.")) {
-      const stateKey = getUserStateKey();
-      await supabaseClient.auth.signOut();
-      if (stateKey) localStorage.removeItem(stateKey);
-      currentUserId = null;
-      initializeDefaultState();
-      
-      const overlay = document.getElementById('sign-in-screen');
-      overlay.classList.remove('hidden');
-      overlay.offsetHeight; // force reflow
-      overlay.style.opacity = '1';
-      overlay.style.pointerEvents = 'auto';
-      
+      try {
+        const { error } = await supabaseClient.auth.signOut();
+        if (error) throw error;
+      } catch {
+        showToast("Sign-out could not be completed. Please try again.", "warning");
+        return;
+      }
+      lockSignedOutWorkspace();
       showToast("Signed out. Workspace locked.", "info");
-      navigateTo('dashboard');
     }
+  }
+
+  function lockSignedOutWorkspace() {
+    if (!currentUserId) return;
+    currentUserId = null;
+    clearTutorConversation();
+    appState = { progress: {}, mockTests: [], studySchedule: [], scratchpad: '' };
+    initializeDefaultState();
+    clearInterval(activeQuiz.timerInterval);
+    clearInterval(activeExam.timerInterval);
+    document.getElementById('mock-exam-simulation-workspace').style.display = 'none';
+    document.getElementById('mock-submission-confirm-overlay').style.display = 'none';
+    updateUserProfileUI({});
+    signinForm?.reset();
+    textarea.value = '';
+    closeUtilityPanel();
+    const overlay = document.getElementById('sign-in-screen');
+    overlay.classList.remove('hidden');
+    overlay.style.opacity = '1';
+    overlay.style.pointerEvents = 'auto';
+    switchAuthMode('login');
+    navigateTo('dashboard');
   }
   if (signOutBtn) signOutBtn.addEventListener('click', handleSignOut);
   if (mobileSignOutBtn) mobileSignOutBtn.addEventListener('click', handleSignOut);
@@ -2933,19 +2953,24 @@ document.addEventListener('DOMContentLoaded', () => {
   tabAssistant.addEventListener('click', () => switchUtilityTab('assistant'));
   tabNotes.addEventListener('click', () => switchUtilityTab('notes'));
 
+  function closeUtilityPanel() {
+    panel.style.display = 'none';
+    fab.classList.remove('is-open');
+    fab.setAttribute('aria-expanded', 'false');
+  }
+
   fab.addEventListener('click', () => {
+    if (!currentUserId) return;
     const isShowing = panel.style.display === 'flex';
     if (isShowing) {
-      panel.style.display = 'none';
-      fab.classList.remove('is-open');
-      fab.setAttribute('aria-expanded', 'false');
+      closeUtilityPanel();
     } else {
       panel.style.display = 'flex';
       fab.classList.add('is-open');
       fab.setAttribute('aria-expanded', 'true');
       textarea.value = appState.scratchpad;
       switchUtilityTab('assistant');
-      if (assistantMessages.length === 0) {
+      if (!assistantMessagesEl.childElementCount) {
         renderAssistantWelcomeMessage();
       }
     }
@@ -2979,6 +3004,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const assistantHistory = []; // Completed question/answer pairs only.
   let assistantIsLoading = false;
+  let assistantRequestController = null;
 
   const assistantMessagesEl = document.getElementById('assistant-messages');
   const assistantForm = document.getElementById('assistant-input-form');
@@ -3155,6 +3181,18 @@ CeeFusion is a CEE Nepal / NEET entrance exam preparation platform. Key facts to
     appendAssistantMessage('system', "Hi! I’m your CeeFusion study tutor. Ask for a clear explanation, a worked example, or a revision plan. Open a chapter or quiz and I’ll use its study material to help.");
   }
 
+  function clearTutorConversation() {
+    assistantRequestController?.abort();
+    assistantRequestController = null;
+    assistantHistory.length = 0;
+    assistantMessagesEl.replaceChildren();
+    assistantInput.value = '';
+    assistantIsLoading = false;
+    assistantSendBtn.disabled = false;
+    assistantInput.disabled = false;
+    assistantMessagesEl.setAttribute('aria-busy', 'false');
+  }
+
   function appendAssistantMessage(role, text) {
     const bubble = document.createElement('div');
     const roleClass = role === 'user' ? 'assistant-msg-user'
@@ -3183,7 +3221,7 @@ CeeFusion is a CEE Nepal / NEET entrance exam preparation platform. Key facts to
    * returns { reply: string }.
    */
   async function sendAssistantMessage(userText, request = null) {
-    if (assistantIsLoading) return;
+    if (assistantIsLoading || !currentUserId) return;
     assistantMessagesEl.querySelectorAll('.assistant-msg-error').forEach(bubble => bubble.remove());
     if (!request) {
       appendAssistantMessage('user', userText);
@@ -3204,11 +3242,15 @@ CeeFusion is a CEE Nepal / NEET entrance exam preparation platform. Key facts to
     assistantMessagesEl.setAttribute('aria-busy', 'true');
     const typingBubble = appendAssistantTypingIndicator();
     const controller = new AbortController();
+    assistantRequestController = controller;
     const timeout = setTimeout(() => controller.abort(), 60000);
     try {
       if (!supabaseClient) throw new Error('The tutor is unavailable. Please refresh the page and try again.');
       const { data: sessionData, error: sessionError } = await supabaseClient.auth.getSession();
-      if (sessionError || !sessionData.session) throw new Error('Please log in to use your study tutor.');
+      if (assistantRequestController !== controller) return;
+      if (sessionError || sessionData.session?.user.id !== currentUserId) {
+        throw new Error('Please log in to use your study tutor.');
+      }
       const response = await fetch(ASSISTANT_API_ENDPOINT, {
         method: 'POST',
         signal: controller.signal,
@@ -3220,6 +3262,7 @@ CeeFusion is a CEE Nepal / NEET entrance exam preparation platform. Key facts to
         body: JSON.stringify(request)
       });
       const data = await response.json().catch(() => ({}));
+      if (assistantRequestController !== controller) return;
       if (!response.ok) {
         const messages = {
           401: 'Your session has expired. Please log in again.',
@@ -3235,6 +3278,7 @@ CeeFusion is a CEE Nepal / NEET entrance exam preparation platform. Key facts to
       if (assistantHistory.length > 8) assistantHistory.splice(0, 2);
       appendAssistantMessage('assistant', data.reply);
     } catch (error) {
+      if (assistantRequestController !== controller) return;
       const message = error.name === 'AbortError' ? 'The tutor took too long to respond. Please try again.'
         : error instanceof TypeError
           ? (navigator.onLine ? 'The tutor could not be reached. Please try again shortly.' : 'You appear to be offline. Reconnect and try again.')
@@ -3249,18 +3293,21 @@ CeeFusion is a CEE Nepal / NEET entrance exam preparation platform. Key facts to
     } finally {
       clearTimeout(timeout);
       typingBubble.remove();
-      assistantIsLoading = false;
-      assistantSendBtn.disabled = false;
-      assistantInput.disabled = false;
-      assistantMessagesEl.setAttribute('aria-busy', 'false');
-      assistantMessagesEl.scrollTop = assistantMessagesEl.scrollHeight;
-      if (panel.style.display === 'flex') assistantInput.focus();
+      if (assistantRequestController === controller) {
+        assistantRequestController = null;
+        assistantIsLoading = false;
+        assistantSendBtn.disabled = false;
+        assistantInput.disabled = false;
+        assistantMessagesEl.setAttribute('aria-busy', 'false');
+        assistantMessagesEl.scrollTop = assistantMessagesEl.scrollHeight;
+        if (panel.style.display === 'flex') assistantInput.focus();
+      }
     }
   }
 
   document.querySelectorAll('[data-tutor-prompt]').forEach(button => {
     button.addEventListener('click', () => {
-      if (assistantIsLoading) return;
+      if (assistantIsLoading || !currentUserId) return;
       if (button.dataset.tutorPrompt.startsWith('Give me a hint') && !getCurrentQuestionContext()) {
         appendAssistantMessage('system', 'Open a quiz question to get a hint without revealing the answer. You can also type a CEE or NEET practice question here.');
         assistantInput.focus();
@@ -3276,51 +3323,6 @@ CeeFusion is a CEE Nepal / NEET entrance exam preparation platform. Key facts to
     if (!text || assistantIsLoading) return;
     sendAssistantMessage(text);
   });
-
-  // ==========================================================================
-  // CONTACT FORM FIELD VALIDATION
-  // ==========================================================================
-  const form = document.getElementById('edupeak-contact-form');
-  if (form) {
-    form.addEventListener('submit', (e) => {
-      e.preventDefault();
-
-      const name = document.getElementById('contact-name');
-      const email = document.getElementById('contact-email');
-      const msg = document.getElementById('contact-message');
-      
-      let valid = true;
-
-      // Resets
-      [name, email, msg].forEach(f => f.style.borderColor = '');
-
-      if (name.value.trim().length < 3) {
-        name.focus();
-        name.style.borderColor = '#ef4444';
-        valid = false;
-      }
-
-      const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-      if (!emailPattern.test(email.value.trim())) {
-        if (valid) email.focus();
-        email.style.borderColor = '#ef4444';
-        valid = false;
-      }
-
-      if (msg.value.trim().length < 10) {
-        if (valid) msg.focus();
-        msg.style.borderColor = '#ef4444';
-        valid = false;
-      }
-
-      if (valid) {
-        showToast("Message successfully sent to Austin, TX support center!", "success");
-        form.reset();
-      } else {
-        showToast("Details are incorrect. Try again.", "warning");
-      }
-    });
-  }
 
   // FAQs Accordions
   const faqsList = document.querySelectorAll('.faq-row');
@@ -3347,7 +3349,7 @@ CeeFusion is a CEE Nepal / NEET entrance exam preparation platform. Key facts to
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (panel.style.display === 'flex') panel.style.display = 'none';
+      if (panel.style.display === 'flex') closeUtilityPanel();
       closeMobileDrawer();
     }
   });
@@ -3361,8 +3363,11 @@ CeeFusion is a CEE Nepal / NEET entrance exam preparation platform. Key facts to
   }
 
   if (supabaseClient) {
-    supabaseClient.auth.onAuthStateChange((event) => {
+    supabaseClient.auth.onAuthStateChange((event, session) => {
       if (event === 'PASSWORD_RECOVERY') switchAuthMode('reset-update');
+      if (event === 'SIGNED_OUT' || (event === 'SIGNED_IN' && currentUserId && session?.user.id !== currentUserId)) {
+        lockSignedOutWorkspace();
+      }
     });
   }
 
