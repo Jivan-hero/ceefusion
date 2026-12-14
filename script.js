@@ -1500,6 +1500,14 @@ document.addEventListener('DOMContentLoaded', () => {
       note.className = 'text-sm text-gray-300 leading-relaxed';
       note.textContent = supplement.note;
       extra.appendChild(note);
+      if (supplement.revisionNote) {
+        const review = document.createElement('p');
+        review.className = note.className;
+        const prefix = document.createElement('strong');
+        prefix.textContent = 'Revision tip: ';
+        review.append(prefix, supplement.revisionNote);
+        extra.appendChild(review);
+      }
       const label = document.createElement('p');
       label.className = 'text-xs text-cyan-300';
       label.textContent = 'Original practice: intermediate and advanced. These additions are not verified past-paper questions.';
